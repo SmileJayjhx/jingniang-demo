@@ -159,6 +159,15 @@ select{appearance:none;padding-right:31px;background:#fff url("data:image/svg+xm
 #gross{accent-color:var(--red);width:100%;height:36px}
 nav button{gap:6px;font-size:.96rem}
 @media(max-width:365px){nav button{gap:4px;font-size:.89rem}.topmetric{padding:12px 13px 0}.amount b{font-size:2rem}.amount span{font-size:.87rem}.zonecard{padding-inline:10px}.matrix{font-size:.89rem}.matrix.labels{font-size:.78rem}.boardhero{height:137px}.boardhero:before{background-size:94% 96%}.boardhero h1{font-size:1.7rem}}
+/* 长按时系统菜单或页面滚动会抢走手势，限制只作用在麦克风按钮。 */
+[data-act=voice],#listen,[data-act=voice] *,#listen *{-webkit-touch-callout:none;-webkit-user-select:none;user-select:none;touch-action:none}
+.speechrow{gap:13px;padding:7px 0 14px}
+#listen{font-weight:600;justify-content:center;min-height:52px;min-width:126px;border-radius:18px;padding:12px 16px}
+#listen.live{opacity:1}
+#speechStatus{overflow-wrap:anywhere;font-size:14px;line-height:1.5}
+#replayClip audio{display:block;width:100%;height:42px;margin-bottom:10px}
+#sheet[data-recording] .sheethead h2{color:var(--red)}
+@media(max-width:350px){#listen{min-width:112px;padding:11px 10px}.speechrow{gap:9px}}
 </style>
 </head>
 <body>
@@ -567,6 +576,217 @@ function clickHQ(a,id){
  return true
 }</script>
 <script>'use strict';
+/**
+ * @typedef {Object} MicSession 一次按压，异步回调以对象身份隔离，禁止旧请求覆盖新内容。
+ * @property {number|string} id 手指、鼠标或键盘编号。
+ * @property {string} prefix 按下前的草稿，系统取消时原样恢复。
+ * @property {boolean} released 松手后只接收该会话的尾句或最后一段音频。
+ * @property {number} timer 录制限时或等待结束事件的定时器。
+ * @property {SpeechRecognition} [engine] 仅在系统听写路径使用。
+ * @property {MediaStream} [stream] 当前获得的音频轨道。
+ * @property {MediaRecorder} [recorder] 仅本机回放使用。
+ */
+let rec=null,clipURL='',localVoiceOnly=false;
+const holdSelector='button[data-act=voice],button[data-act=listen]';
+const keyboardTip='点输入框，用键盘上的麦克风说话。';
+/** 获取此浏览器可用的语音识别构造器。@returns {Function|null} 网络识别失败后改为本页录音。 */
+function speechEngine(){return localVoiceOnly?null:window.SpeechRecognition||window.webkitSpeechRecognition||null}
+/** 判断能否在本地录制并回听。@returns {boolean} 是否有音频流和录制接口。 */
+function canRecord(){return !!(navigator.mediaDevices?.getUserMedia&&window.MediaRecorder)}
+/** 首次打开时就区分能否出文字。@returns {string} 本机输入提示。 */
+function voiceHint(){return speechEngine()?'按住说话，松开后可改字。':canRecord()?'按住可录音回听。转文字请用键盘话筒。':keyboardTip}
+/** 更新录音按钮、屏幕阅读器状态和提示，权限未到时不显示录音中。
+ * @param {string} text 操作说明。
+ * @param {string} [label] 按钮当前动作。
+ * @param {boolean} [live] 话筒确实已开启。
+ * @returns {void}
+ */
+function voiceMessage(text,label='按住说话',live=false){
+ const b=el('listen');if(!b)return;
+ b.classList.toggle('live',live);b.setAttribute('aria-pressed',String(live));
+ b.innerHTML=icon('mic',19)+label;el('speechStatus').textContent=text;
+ el('sheet').toggleAttribute('data-recording',live);
+}
+/** 释放最后一段临时录音，音频不写入持久存储。@returns {void} */
+function forgetClip(){
+ if(!clipURL)return;
+ const slot=el('replayClip');if(slot){slot.querySelector('audio')?.pause();slot.textContent=''}
+ URL.revokeObjectURL(clipURL);clipURL='';
+}
+/** 停止所有音频轨道，包括已过期的异步授权请求。@param {MediaStream} stream 浏览器授予的流。@returns {void} */
+function stopMic(stream){for(const track of stream.getTracks())track.stop()}
+/** 先使所有异步回调失效，再中断识别并释放音频流。
+ * @param {MicSession} s 要结束的会话。
+ * @param {string} reason 提示文本。
+ * @param {boolean} [discard] 取消手势时撤回本次临时识别结果。
+ * @returns {void}
+ */
+function endVoice(s,reason,discard=false){
+ if(!s||s!==rec)return;
+ rec=null;clearTimeout(s.timer);
+ if(discard&&el('words')){el('words').value=s.prefix;draft=s.prefix}
+ if(s.engine){try{s.engine.abort()}catch{}}
+ if(s.recorder?.state==='recording'){try{s.recorder.stop()}catch{}}
+ if(s.stream)stopMic(s.stream);
+ voiceMessage(reason);
+}
+/** 切换抽屉和离开当前页面都不能留下正在运行的话筒。@returns {void} */
+function silence(){endVoice(rec,'录音已停止。',true);forgetClip()}
+/** 为当前按压设置等待上限，过期自动关闭。@param {MicSession} s 所属会话。@param {number} ms 等待毫秒。@param {string} text 超时提示。@returns {void} */
+function deadline(s,ms,text){
+ clearTimeout(s.timer);
+ /** 只回收设置本计时器的会话。@returns {void} */
+ function expired(){if(rec!==s)return;if(!s.released)releaseVoice(s.id);else endVoice(s,text)}
+ s.timer=setTimeout(expired,ms);
+}
+/** 在按下手势中直接启动系统听写，识别结果接在既有草稿后。
+ * @param {MicSession} s 本次按压。
+ * @param {Function} Engine 浏览器的识别构造器。
+ * @returns {void}
+ */
+function hearWords(s,Engine){
+ try{
+  const r=new Engine();s.engine=r;
+  r.lang='zh-CN';r.continuous=true;r.interimResults=true;r.maxAlternatives=1;
+  /** 开始采集才提示用户说话。@returns {void} */
+  r.onstart=function(){
+   if(rec!==s||s.released){try{r.abort()}catch{}return}
+   voiceMessage('正在听，松开后转成文字。','松开结束',true);
+  };
+  /** 每次合并完整结果序列，避免把临时字重复追加到尾句。
+   * @param {SpeechRecognitionEvent} e 按时间排列的多段识别结果，每段取第一候选。
+   * @returns {void}
+   */
+  r.onresult=function(e){
+   if(rec!==s)return;
+   let text='';for(let i=0;i<e.results.length;i++)text+=e.results[i][0].transcript;
+   const before=s.prefix,combined=before+(before&&text&&!/[。！？、，\s]$/.test(before)?'，':'')+text;
+   el('words').value=combined.slice(0,600);draft=el('words').value;
+  };
+  /** 区分权限错误与服务不可用，服务故障时下一次按住改用本地录音。
+   * @param {SpeechRecognitionErrorEvent} e 听写服务的错误码。
+   * @returns {void}
+   */
+  r.onerror=function(e){
+   if(rec!==s)return;
+   if(e.error==='no-speech'||e.error==='aborted'){endVoice(s,'请按住按钮，等显示“正在听”再说。');return}
+   if(e.error==='not-allowed'){endVoice(s,'麦克风未获许可。'+keyboardTip);return}
+   localVoiceOnly=true;endVoice(s,'没能转成文字。'+voiceHint());
+  };
+  /** 释放自然结束的识别会话，保留可编辑文字。@returns {void} */
+  r.onend=function(){
+   if(rec!==s)return;s.engine=null;
+   endVoice(s,el('words').value!==s.prefix?'可以改字，也可以接着说。':'没听清，请再按住说一遍。');
+  };
+  r.start();
+ }catch{localVoiceOnly=true;endVoice(s,voiceHint())}
+}
+/** 在缺少听写的浏览器中收集本地音频，仅用于本次对话的回放。
+ * @param {MicSession} s 本次按压。
+ * @returns {Promise<void>} 录音开始或处理授权、设备失败后结束。
+ */
+async function hearClip(s){
+ // 请求发生在按下时。授权窗口可能比手势活得更久，迟到的流要立即关闭。
+ try{
+  const stream=await navigator.mediaDevices.getUserMedia({audio:true});
+  if(rec!==s||s.released){stopMic(stream);return}
+  s.stream=stream;
+  const writer=new MediaRecorder(stream),chunks=[];s.recorder=writer;
+  /** 收集浏览器产生的有序音频块。@param {BlobEvent} e 一段编码后的音频。@returns {void} */
+  writer.ondataavailable=function(e){if(rec===s&&e.data.size)chunks.push(e.data)};
+  /** 异常中断时优先释放麦克风。@returns {void} */
+  writer.onerror=function(){endVoice(s,'录音中断了。'+keyboardTip)};
+  /** 收到最后一块音频后，生成仅本页可用的播放地址。@returns {void} */
+  writer.onstop=function(){
+   if(rec!==s)return;
+   if(!chunks.length){endVoice(s,'太短了，请按住说完再松手。');return}
+   const audio=document.createElement('audio');
+   forgetClip();clipURL=URL.createObjectURL(new Blob(chunks,{type:writer.mimeType||chunks[0].type}));
+   audio.src=clipURL;audio.controls=true;audio.setAttribute('aria-label','回听刚才的录音');
+   el('replayClip').append(audio);endVoice(s,'可以回听。转文字请用键盘话筒。');
+  };
+  writer.start();voiceMessage('正在录音，松开后可回听。','松开结束',true);
+ }catch(e){endVoice(s,(e.name==='NotAllowedError'?'麦克风未获许可。':'无法录音。')+keyboardTip)}
+}
+/** 开始一次口述。首页话筒先展开抽屉，随后仍在原始手势内请求权限。
+ * @param {HTMLElement} button 触发按钮。
+ * @param {string|number} id 指针编号或键盘标记。
+ * @returns {void}
+ */
+function pressVoice(button,id){
+ // 不在按住时切换到另一个采集源，只有用户再次按下才开新会话。
+ if(rec&&!rec.released)return;
+ if(rec)endVoice(rec,'');
+ if(button.dataset.act==='voice'){draft=photo=draftCid='';hqVoice=false;compose()}
+ if(!el('words'))return;
+ el('replayClip').querySelector('audio')?.pause();
+ const Engine=speechEngine();
+ if(!Engine&&!canRecord()){voiceMessage(keyboardTip);el('words').focus();return}
+ // 由本次手势持有计时器，长按超过一分钟也会收音。
+ const s={id,prefix:el('words').value,released:false,timer:0};rec=s;
+ voiceMessage('首次使用请允许麦克风。','正在开启');
+ deadline(s,60000,'录音已停止。');
+ if(Engine)hearWords(s,Engine);else void hearClip(s);
+}
+/** 松手即停止采集，异步等待最后一段识别结果或音频数据。
+ * @param {number|string} id 与按下时一致的指针编号或键盘标记。
+ * @param {boolean} [cancel] 系统取消、切出窗口时不保留未完成的录音。
+ * @returns {void}
+ */
+function releaseVoice(id,cancel=false){
+ const s=rec;if(!s||s.id!==id||s.released)return;
+ s.released=true;
+ if(cancel){endVoice(s,'已取消，按住可重新说。',true);return}
+ if(!s.engine&&!s.recorder){endVoice(s,'允许麦克风后，再按住说话。');return}
+ voiceMessage(s.engine?'等最后几个字…':'正在准备回放…','已松开');
+ deadline(s,4000,'请检查输入内容，或再按住说一次。');
+ try{
+  if(s.engine)s.engine.stop();
+  else{s.recorder.stop();stopMic(s.stream)}
+ }catch{endVoice(s,'允许麦克风后，再按住说话。')}
+}
+/** 识别主指针或空格键，阻止长按菜单以及抬手生成的重复点击。
+ * @param {PointerEvent|MouseEvent|TouchEvent|KeyboardEvent} e 原生输入事件。
+ * @returns {void}
+ */
+function holdStart(e){
+ const b=e.target.closest?.(holdSelector);
+ if(!b||e.isPrimary===false||e.button>0||e.repeat||e.touches?.length>1)return;
+ if(e.type==='keydown'&&e.key!==' '&&e.key!=='Enter')return;
+ if(e.cancelable)e.preventDefault();
+ const id=e.pointerId??e.changedTouches?.[0]?.identifier??(e.type==='keydown'?'key':'mouse');
+ pressVoice(b,id);
+ // 首页按钮进入 inert 状态后已不能捕获触摸，改由一直显示的抽屉接收松手事件。
+ if(e.pointerId!=null&&el('listen')){try{el('listen').setPointerCapture(id)}catch{}}
+}
+/** 松开或中断时只结束对应的手指。@param {Event} e 指针、触屏或键盘事件。@returns {void} */
+function holdEnd(e){
+ if(!rec)return;
+ if(e.type==='keyup'&&e.key!==' '&&e.key!=='Enter')return;
+ const cancel=e.type.endsWith('cancel')||e.type==='lostpointercapture';
+ if(e.changedTouches){for(const t of e.changedTouches)releaseVoice(t.identifier,cancel);return}
+ releaseVoice(e.pointerId??(e.type==='keyup'?'key':'mouse'),cancel);
+}
+/** 禁止系统长按菜单抢走录音手势。@param {MouseEvent} e 上下文菜单事件。@returns {void} */
+function blockMenu(e){if(e.target.closest?.(holdSelector)||rec&&!rec.released)e.preventDefault()}
+/** 丢弃由按压动作合成的点击，保留屏幕阅读器发出的独立激活。@param {MouseEvent} e 激活事件。@returns {void} */
+function filterVoiceClick(e){
+ if(e.detail&&e.target.closest?.(holdSelector)){e.preventDefault();e.stopImmediatePropagation()}
+}
+/** 页面隐藏时不保留任何活动会话。@returns {void} */
+function micVisibility(){if(document.hidden)endVoice(rec,'录音已停止，请重新按住。',true)}
+/** 系统权限窗或切换应用可能吞掉抬手事件。@returns {void} */
+function micBlur(){if(rec&&!rec.released)endVoice(rec,'允许麦克风后，再按住说话。',true)}
+const pressEvents=window.PointerEvent?['pointerdown']:['touchstart','mousedown'];
+const releaseEvents=window.PointerEvent?['pointerup','pointercancel','lostpointercapture']:['touchend','touchcancel','mouseup'];
+for(const kind of [...pressEvents,'keydown'])document.addEventListener(kind,holdStart,{capture:true,passive:false});
+for(const kind of [...releaseEvents,'keyup'])document.addEventListener(kind,holdEnd,true);
+document.addEventListener('contextmenu',blockMenu,true);
+document.addEventListener('click',filterVoiceClick,true);
+document.addEventListener('visibilitychange',micVisibility);
+window.addEventListener('blur',micBlur);
+</script>
+<script>'use strict';
 const glyphs={
  board:'<rect x="3" y="3" width="18" height="18" rx="4"/><path d="M8 16v-4m4 4V7m4 9v-6"/>',
  mic:'<rect x="8" y="2" width="8" height="13" rx="4"/><path d="M5 10v1a7 7 0 0 0 14 0v-1M12 18v4m-4 0h8"/>',
@@ -605,7 +825,7 @@ const key='jingniang:experience:2', examples=['明早给张总回个电话','明
 function initial(){return {tasks:[
 {id:'t1',title:'把小瓶装的报价发给王姐',due:'上午 10:30',owner:'我',cid:'w',done:false},
 {id:'t2',title:'问刘姐周末的酒还剩几箱',due:'下午 3:00',owner:'小陈',cid:'l',done:false}],notes:[],limit:30,days:14,reached:{}}}
-let state=initial(),page='boss',area='全部',mode='all',search='',selected='',draft='',photo='',draftCid='',rec=null,toastTimer,previousFocus,dirtyPhoto=0,parsed=null;
+let state=initial(),page='boss',area='全部',mode='all',search='',selected='',draft='',photo='',draftCid='',toastTimer,previousFocus,dirtyPhoto=0,parsed=null;
 try{const saved=JSON.parse(localStorage.getItem(key));if(saved&&Array.isArray(saved.tasks)&&Array.isArray(saved.notes))state=saved}catch{}
 /** 仅在当前浏览器保存用户确认的变更。@returns {boolean} 持久化成功与否，失败时页面内仍可操作。 */
 function persist(){try{localStorage.setItem(key,JSON.stringify(state));return true}catch{return false}}
@@ -715,7 +935,7 @@ function home(){
  let memos='';
  for(const n of state.notes)memos+='<button class="line" '+act('note',n.id)+'>'+(n.image?'<img alt="照片" class="thumb" src="'+esc(n.image)+'">':'')+'<span>'+esc(n.text.slice(0,46))+'</span>'+chev+'</button>';
  return '<section class="hero"><div class="date">'+(now.getMonth()+1)+'月'+now.getDate()+'日　星期'+'日一二三四五六'[day]+'</div><h1>'+greet+'</h1><button class="hot" '+act('filter','alert')+'>'+alerts.length+' 家客户要留意 '+icon('right',16)+'</button></section>'+
- '<section class="card voice"><button class="speak" '+act('voice')+'><span class="sound">'+wave()+'<span class="mic">'+icon('mic',38)+'</span>'+wave()+'</span>点一下，说件事</button>'+
+ '<section class="card voice"><button class="speak" '+act('voice')+'><span class="sound">'+wave()+'<span class="mic">'+icon('mic',38)+'</span>'+wave()+'</span>按住说话</button>'+
  '<button '+act('sample','0')+' class="example">'+icon('play',17)+'试一句「明早给张总回个电话」</button>'+
  '<div class="tools"><button '+act('type')+'>'+icon('keyboard')+'打字</button><button '+act('photo')+'>'+icon('camera')+'拍照记事</button></div></section>'+
  '<div class="sectionhead"><h2>客户提醒<span class="count">'+alerts.length+'</span></h2><button '+act('filter','alert')+'>查看全部 '+icon('right',15)+'</button></div><div class="card list">'+alertsHTML(alerts.slice(0,2))+'</div>'+
@@ -735,7 +955,7 @@ function updateList(){
 function crm(){
  let regions='';for(const a of ['全部','北京','河北','天津'])regions+='<button '+act('area',a)+'>'+a+'</button>';
  return '<div class="crm"><div class="top"><h1>我的客户</h1><button '+act('rules')+'>'+icon('tune',17)+'提醒设置</button></div>'+
- '<div class="search">'+icon('search',19)+'<input aria-label="搜索客户" type="search" id="q" placeholder="搜客户、联系人或业务员" value="'+esc(search)+'"><button '+act('voice')+' aria-label="语音查客户" style="padding:8px 0 8px 9px">'+icon('mic')+'</button></div>'+
+ '<div class="search">'+icon('search',19)+'<input aria-label="搜索客户" type="search" id="q" placeholder="搜客户、联系人或业务员" value="'+esc(search)+'"><button '+act('voice')+' aria-label="按住说话查客户" style="padding:8px 0 8px 9px">'+icon('mic')+'</button></div>'+
  '<div id="stats" class="stats"></div><div class="regions" id="regions">'+regions+'</div></div>'+
  '<div class="sectionhead" style="margin-top:13px"><h3 id="caption"></h3><small id="compare">对比前 7 天 · 箱</small></div><div class="list card" id="rows"></div>'
 }
@@ -748,11 +968,6 @@ function render(){
  if(page==='customers')updateList();
 }
 
-/** 清理话筒会话，丢弃离开页面后的回调。@returns {void} */
-function silence(){
- const ref=rec;rec=null;
- if(ref){try{ref.abort()}catch{}}
-}
 /** 打开底部抽屉。@param {string} title 标题。@param {string} content 受控模板。@param {string} back 返回动作名。@returns {void} */
 function show(title,content,back=''){
  silence();
@@ -790,50 +1005,21 @@ function choices(id){
  for(const c of people)options+='<option value="'+c.id+'" '+(id===c.id?'selected':'')+'>'+c.name+' · '+c.contact+'</option>';
  return '<label class="label" for="cid">相关客户</label><select id="cid">'+options+'</select>'
 }
-/** 处理浏览器语音能力不可用或转写失败的提示。@param {string} reason 状态文案。@returns {void} */
-function voiceIdle(reason){
- if(!el('listen'))return;
- el('listen').classList.remove('live');el('listen').innerHTML=icon('mic',18)+'说话';el('speechStatus').textContent=reason;
-}
-/** 以手机中文听写为降级路径，绝不把预设内容冒充语音结果。@returns {void} */
-function dictate(){
- // 用户轻触后才调用系统的中文语音识别，已有文本作为追加的前缀。
- const input=el('words');if(!input)return;
- if(rec){try{rec.stop()}catch{silence();voiceIdle('可以继续打字。')}return}
- const Engine=window.SpeechRecognition||window.webkitSpeechRecognition;
- const fallback='点输入框，用手机键盘上的麦克风说话。';
- if(!Engine){voiceIdle(fallback);input.focus();return}
- try{
- const r=new Engine(),prefix=input.value.trim();rec=r;
- r.lang='zh-CN';r.continuous=false;r.interimResults=true;r.maxAlternatives=1;
- /** 将会话转写合成可直接校对的草稿。@param {SpeechRecognitionEvent} e 浏览器返回的候选序列。@returns {void} */
- r.onresult=function(e){
-  if(rec!==r)return;let addition='';for(let i=0;i<e.results.length;i++)addition+=e.results[i][0].transcript;
-  input.value=prefix+(prefix&&addition?'，':'')+addition;draft=input.value;
- };
- /** 在拒绝授权或网络失败时提供键盘替代。@param {SpeechRecognitionErrorEvent} e 语音错误。@returns {void} */
- r.onerror=function(e){if(rec!==r)return;rec=null;voiceIdle((e.error==='not-allowed'?'麦克风没打开。':e.error==='no-speech'?'没听清。':'当前浏览器没能转写。')+fallback)};
- /** 恢复可追加口述的状态。@returns {void} */
- r.onend=function(){if(rec!==r)return;rec=null;voiceIdle(input.value.trim()!==prefix?'可以改字，也可以接着说。':fallback)};
- // 状态跟随真实会话，不使用模拟转写或假进度。
- r.start();el('listen').classList.add('live');el('listen').innerHTML=icon('stop',18)+'说完了';
- el('speechStatus').textContent='正在听…';
- }catch{silence();voiceIdle(fallback);input.focus()}
-}
 /** 编辑文字、转写与照片。@param {string} action 初始操作。@returns {void} */
 function compose(action=''){
  const c=person(draftCid);
  let samples='';
  if(hqVoice){let i=0;for(const q of ['不算最大那家，今年还增长吗？','哪个大区库存最多？','市场费花了多少？','新品的补单情况怎么样？'])samples+='<button class="line" '+act('chooseHQ',String(i++))+'><span>'+q+'</span>'+chev+'</button>'}
  else if(!c)for(let i=0;i<examples.length;i++)samples+='<button class="line" '+act('sample',String(i))+'><span>'+examples[i]+'</span>'+chev+'</button>';
- show(hqVoice?'问经营情况':c?c.name+' · 记回访':'跟助理说', '<div class="speechrow"><button class="listen" id="listen" '+act('listen')+'>'+icon('mic',18)+'说话</button><span id="speechStatus" class="small" role="status">手机键盘也可以语音输入。</span></div>'+
+ show(hqVoice?'问经营情况':c?c.name+' · 记回访':'跟助理说', '<div class="speechrow"><button class="listen" id="listen" '+act('listen')+'>'+icon('mic',18)+'按住说话</button><span id="speechStatus" class="small" role="status"></span></div><div id="replayClip"></div>'+
  '<textarea id="words" rows="3" maxlength="600" placeholder="'+(hqVoice?'比如，华东这季度怎么样？':c?'刚聊了什么？下次什么时候联系？':'比如，明早给张总回个电话')+'">'+esc(draft)+'</textarea>'+
  '<div id="attachment"></div><div class="row"><button class="minor" '+act('choose')+'>'+icon('camera',18)+' 添加照片</button><span class="small">照片仅作附件</span></div>'+
  '<button class="primary" '+act('parse')+'>'+(hqVoice?'查一下':'整理一下')+'</button>'+
  (samples?'<div class="sectionhead"><h3>也可以试试</h3></div><div class="examples">'+samples+'</div>':'')+
- '<p class="small" style="margin-top:15px">语音由浏览器转写，可能联网。体验时请用虚构信息。</p>',c?'customerBack':'');
+ '<p class="small" style="margin-top:15px">浏览器转写可能联网。回听的录音只留在本页，关闭后清除。</p>',c?'customerBack':'');
  drawPhoto();
- if(action==='voice')dictate();else if(action==='type')el('words').focus();else if(action==='photo')pickPhoto();
+ voiceMessage(voiceHint());
+ if(action==='type')el('words').focus();else if(action==='photo')pickPhoto();
 }
 /** 更新照片的预览与移除操作。@returns {void} */
 function drawPhoto(){
@@ -858,7 +1044,7 @@ async function attach(file){
 function parse(){
  // 保留语音原文，图片只作附件，存在附件时总需进入保存预览。
  if(el('words'))draft=el('words').value.trim();
- if(!draft&&!photo){toast('先说句话，或选一张照片。');return}
+ if(!draft&&!photo){if(clipURL){voiceMessage('点输入框，用键盘上的麦克风转成文字。');el('words').focus()}else toast('请先输入内容。');return}
  silence();
  if(!draftCid&&!photo&&routeHQ(draft)){hqVoice=false;return}
  if(hqVoice&&!photo){toast('可以问大区、库存、新品、费用，或点下面的例子。');return}
@@ -943,7 +1129,7 @@ function level(n){
 function about(){
  show('京酿 · 体验版','<p class="bodytext">试着问“张总上次说了什么”，或者说“明早让小李查一下价格，下午我给张总回电话”。</p><p class="bodytext">这里的客户和订单都是虚构的。网页按常见说法整理待办、查客户和筛选进货变化。说法没听懂时，可以直接记成备忘。</p><p class="bodytext">浏览器可能联网转写语音。文字和照片只存本机，照片不做识别。不会自动联系客户、推送提醒或同步到其他设备。</p><button class="secondary" '+act('reset')+'>'+icon('replay')+' 恢复初始演示</button>')
 }
-/** 响应单页内的按钮，按手机手势直接触发语音和相机权限。@param {MouseEvent} e 点击事件。@returns {void} */
+/** 响应普通点击和键盘激活。按住说话单独处理，避免松手后二次开始。@param {MouseEvent} e 点击事件。@returns {void} */
 function click(e){
  // 遮罩关闭不保存草稿。业务操作只从已声明的按钮进入。
  if(e.target===el('shade')){closeSheet();return}
@@ -970,7 +1156,7 @@ function click(e){
  case 'choose':pickPhoto();break;
  case 'unphoto':dirtyPhoto++;photo='';drawPhoto();break;
  case 'sample':draft=examples[Number(id)];if(el('words'))el('words').value=draft;parse();break;
- case 'listen':dictate();break;
+ case 'listen':if(!rec)voiceMessage(voiceHint());break;
  case 'parse':parse();break;
  case 'reword':compose();break;
  case 'justNote':parsed.items=[];preview();break;
@@ -982,7 +1168,7 @@ function click(e){
  }
 }
 /** 监听输入框，只更新需要变化的局部列表。@param {Event} e 表单输入事件。@returns {void} */
-function input(e){if(e.target.id==='gross')profitPreview();else if(e.target.id==='excludeName'){omit=e.target.value;render()}else if(e.target.id==='dayLimit')level(Number(el('levels').querySelector('.active').dataset.id));else if(e.target.id==='q'){search=e.target.value;updateList()}else if(e.target.id==='words')draft=e.target.value}
+function input(e){if(e.target.id==='gross')profitPreview();else if(e.target.id==='excludeName'){omit=e.target.value;render()}else if(e.target.id==='dayLimit')level(Number(el('levels').querySelector('.active').dataset.id));else if(e.target.id==='q'){search=e.target.value;updateList()}else if(e.target.id==='words'){if(rec)endVoice(rec,'已切换到键盘。');draft=e.target.value}}
 /** 接收图片选择，不保留文件输入框的引用。@returns {void} */
 function fileChanged(){const f=el('file').files[0];if(f)void attach(f)}
 /** 支持键盘取消。@param {KeyboardEvent} e 键盘事件。@returns {void} */
